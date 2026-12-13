@@ -365,12 +365,174 @@ def generate_speculative_regimes_chart() -> Path:
     return out_path
 
 
+def generate_cudagraph_speedup_chart() -> Path:
+    fig, (ax_l, ax_r) = plt.subplots(1, 2, figsize=(15.0, 6.0), facecolor=BG_FIG)
+    fig.subplots_adjust(top=0.80, bottom=0.14, left=0.06, right=0.97, wspace=0.22)
+
+    fig.suptitle(
+        "Phase 5: CUDA Graph Draft Capture Eliminates CPU Launch Overhead (Tesla T4, SM 7.5)",
+        color=TEXT_COLOR,
+        fontsize=14,
+        fontweight="bold",
+        y=0.95,
+    )
+    fig.text(
+        0.5,
+        0.885,
+        "Target: Qwen2.5-7B-Instruct (4-bit NF4)  |  Draft: Qwen2.5-0.5B-Instruct (FP16)  |  VRAM Delta: +0.01 MB (6,839.06 → 6,839.07 MB)",
+        ha="center",
+        color=MUTED_TEXT,
+        fontsize=10.2,
+    )
+
+    # Left Panel: Bench 5A — Draft Kernel Launch Latency T_dft(1)
+    _style_axis(ax_l)
+    batches = [1, 2, 4, 8, 16]
+    x_l = np.arange(len(batches))
+    w_l = 0.36
+    eager_ms = [28.055, 27.836, 37.196, 28.290, 28.297]
+    cg_ms = [8.017, 7.863, 7.990, 8.502, 9.368]
+    speedups_5a = [3.50, 3.54, 4.66, 3.33, 3.02]
+
+    b_e = ax_l.bar(x_l - w_l / 2, eager_ms, width=w_l, label="Eager T_dft(1)", color=COLOR_CYAN, edgecolor="#0f172a")
+    b_c = ax_l.bar(x_l + w_l / 2, cg_ms, width=w_l, label="CUDA Graph T_dft(1)", color=COLOR_GREEN, edgecolor="#0f172a")
+
+    for xi, be, bc, ve, vc, spd in zip(x_l, b_e, b_c, eager_ms, cg_ms, speedups_5a):
+        ax_l.text(
+            be.get_x() + be.get_width() / 2.0,
+            ve + 0.7,
+            f"{ve:.3f}",
+            ha="center",
+            va="bottom",
+            color=COLOR_CYAN,
+            fontsize=8.2,
+            fontweight="bold",
+        )
+        ax_l.text(
+            bc.get_x() + bc.get_width() / 2.0,
+            vc + 0.7,
+            f"{vc:.3f}",
+            ha="center",
+            va="bottom",
+            color=COLOR_GREEN,
+            fontsize=8.2,
+            fontweight="bold",
+        )
+        ax_l.text(
+            xi,
+            ve + 3.6,
+            f"{spd:.2f}×",
+            ha="center",
+            va="bottom",
+            color=COLOR_GREEN,
+            fontsize=8.6,
+            fontweight="bold",
+            bbox=dict(boxstyle="round,pad=0.2", facecolor="#064e3b", edgecolor=COLOR_GREEN, linewidth=0.8),
+        )
+
+    ax_l.set_xticks(x_l)
+    ax_l.set_xticklabels([str(b) for b in batches], color=TEXT_COLOR)
+    ax_l.set_xlabel("Batch Size", color=TEXT_COLOR, fontsize=10.5)
+    ax_l.set_ylabel("Median T_dft(1) Latency (ms)", color=TEXT_COLOR, fontsize=10.5)
+    ax_l.set_title("Bench 5A: Draft Launch Latency (ctx=256, 50 repeats)", color=TEXT_COLOR, fontsize=11.3, fontweight="bold", pad=10)
+    ax_l.set_ylim(0, 49.5)
+    ax_l.legend(loc="upper left", facecolor=BG_AX, edgecolor="#475569", labelcolor=TEXT_COLOR, fontsize=9.2)
+    ax_l.text(
+        0.98,
+        0.96,
+        "Bench 5A Peak VRAM: 1,008.63 MB\n3.02×–4.66× faster draft dispatch",
+        transform=ax_l.transAxes,
+        ha="right",
+        va="top",
+        color=TEXT_COLOR,
+        fontsize=8.9,
+        bbox=dict(boxstyle="round,pad=0.35", facecolor="#0f172a", edgecolor=COLOR_GREEN, linewidth=1.0),
+    )
+
+    # Right Panel: Bench 5B — End-to-End Speculative Decoding (K=5, max_new_tokens=128)
+    _style_axis(ax_r)
+    regimes = ["Code\n(α = 0.653)", "High-Entropy\n(α = 0.215)"]
+    x_r = np.arange(len(regimes))
+    w_r = 0.24
+
+    tps_base = [15.82, 16.46]
+    tps_eager = [14.73, 8.17]
+    tps_cg = [25.67, 14.59]
+    spd_eager = [0.93, 0.50]
+    spd_cg = [1.62, 0.89]
+
+    r_b = ax_r.bar(x_r - w_r, tps_base, width=w_r, label="Baseline (K=0)", color=COLOR_CYAN, edgecolor="#0f172a")
+    r_e = ax_r.bar(x_r, tps_eager, width=w_r, label="Eager Draft (K=5)", color=COLOR_AMBER, edgecolor="#0f172a")
+    r_c = ax_r.bar(x_r + w_r, tps_cg, width=w_r, label="CUDA Graph Draft (K=5)", color=COLOR_GREEN, edgecolor="#0f172a")
+
+    for bar, val in zip(r_b, tps_base):
+        ax_r.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 0.5,
+            f"{val:.2f}\n(1.00×)",
+            ha="center",
+            va="bottom",
+            color=COLOR_CYAN,
+            fontsize=8.9,
+            fontweight="bold",
+        )
+    for bar, val, spd in zip(r_e, tps_eager, spd_eager):
+        ax_r.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 0.5,
+            f"{val:.2f}\n({spd:.2f}×)",
+            ha="center",
+            va="bottom",
+            color=COLOR_AMBER,
+            fontsize=8.9,
+            fontweight="bold",
+        )
+    for idx, (bar, val, spd) in enumerate(zip(r_c, tps_cg, spd_cg)):
+        label_str = f"{val:.2f}\n({spd:.2f}×)"
+        ax_r.text(
+            bar.get_x() + bar.get_width() / 2.0,
+            val + 0.5,
+            label_str,
+            ha="center",
+            va="bottom",
+            color=COLOR_GREEN,
+            fontsize=9.1 if idx == 0 else 8.9,
+            fontweight="bold",
+        )
+
+    ax_r.set_xticks(x_r)
+    ax_r.set_xticklabels(regimes, color=TEXT_COLOR, fontsize=10.5)
+    ax_r.set_ylabel("Generation Throughput (tok/s)", color=TEXT_COLOR, fontsize=10.5)
+    ax_r.set_title("Bench 5B: End-to-End Throughput (K=5, 128 tokens)", color=TEXT_COLOR, fontsize=11.3, fontweight="bold", pad=10)
+    ax_r.set_ylim(0, 34.5)
+    ax_r.legend(loc="upper left", facecolor=BG_AX, edgecolor="#475569", labelcolor=TEXT_COLOR, fontsize=9.0)
+    ax_r.text(
+        0.98,
+        0.96,
+        "Code CUDA Graph: 25.67 tok/s (38.96 ms TPOT)\n"
+        "0.93× Eager → 1.62× CUDA Graph speedup\n"
+        "Identical α preserved | +0.01 MB VRAM overhead",
+        transform=ax_r.transAxes,
+        ha="right",
+        va="top",
+        color=TEXT_COLOR,
+        fontsize=8.8,
+        bbox=dict(boxstyle="round,pad=0.38", facecolor="#0f172a", edgecolor=COLOR_GREEN, linewidth=1.0),
+    )
+
+    out_path = ASSETS_DIR / "cudagraph_speedup_t4.png"
+    fig.savefig(out_path, dpi=200, facecolor=BG_FIG)
+    plt.close(fig)
+    return out_path
+
+
 def main() -> None:
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
     paths = [
         generate_continuous_vs_static_chart(),
         generate_batch_scaling_knee_chart(),
         generate_speculative_regimes_chart(),
+        generate_cudagraph_speedup_chart(),
     ]
     for path in paths:
         size_kb = path.stat().st_size / 1024.0
