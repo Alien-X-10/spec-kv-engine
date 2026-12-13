@@ -377,3 +377,77 @@ def test_hf_paged_adapter_cpu_smoke() -> None:
     assert torch.equal(spec.output_ids, base.output_ids)
     assert engine.target_kv_manager.num_free_blocks() == 16
     assert engine.draft_kv_manager.num_free_blocks() == 16
+
+
+def test_mismatched_padded_vocab_sizes() -> None:
+    """Verify SpeculativeEngine slices logits to min(target.vocab_size, draft.vocab_size) cleanly."""
+    # Case 1: Target has padded vocab (64) > Draft vocab (48), mimicking Qwen2.5-7B (152064) vs 0.5B (151936)
+    target_padded = MockPagedCausalLM(vocab_size=64, seed=42, device="cpu")
+    # Force high logit on token >= 48 in target so slicing to :48 is genuinely exercised
+    with torch.no_grad():
+        target_padded.lm_head[:, 48:] += 10.0
+    draft_smaller = MockPagedCausalLM(vocab_size=48, seed=77, device="cpu")
+
+    engine = SpeculativeEngine(
+        target_model=target_padded,
+        draft_model=draft_smaller,
+        target_num_blocks=32,
+        draft_num_blocks=32,
+        block_size=4,
+    )
+    assert engine.vocab_size == 48
+
+    prompt = torch.tensor([[1, 5, 9, 13]], dtype=torch.int64)
+    base = engine.generate(prompt, max_new_tokens=32, lookahead_k=0, temperature=0.0)
+    spec = engine.generate(prompt, max_new_tokens=32, lookahead_k=4, temperature=0.0)
+    assert torch.equal(spec.output_ids, base.output_ids)
+    assert int(spec.generated_ids.max().item()) < 48
+    assert engine.target_kv_manager.num_free_blocks() == 32
+    assert engine.draft_kv_manager.num_free_blocks() == 32
+
+    # Case 2: Draft has larger padded vocab (64) > Target vocab (48)
+    target_smaller = MockPagedCausalLM(vocab_size=48, seed=42, device="cpu")
+    draft_padded = MockPagedCausalLM(vocab_size=64, seed=77, device="cpu")
+    with torch.no_grad():
+        draft_padded.lm_head[:, 48:] += 10.0
+
+    engine2 = SpeculativeEngine(
+        target_model=target_smaller,
+        draft_model=draft_padded,
+        target_num_blocks=32,
+        draft_num_blocks=32,
+        block_size=4,
+    )
+    assert engine2.vocab_size == 48
+    base2 = engine2.generate(prompt, max_new_tokens=32, lookahead_k=0, temperature=0.0)
+    spec2 = engine2.generate(prompt, max_new_tokens=32, lookahead_k=4, temperature=0.0)
+    assert torch.equal(spec2.output_ids, base2.output_ids)
+    assert int(spec2.generated_ids.max().item()) < 48
+
+
+def test_engine_generator_device_normalization() -> None:
+    """Verify SpeculativeEngine accepts normalized equivalent devices and rejects mismatched ones."""
+    target = MockPagedCausalLM(vocab_size=48, seed=42, device="cpu")
+    draft = MockPagedCausalLM(vocab_size=48, seed=77, device="cpu")
+    engine = SpeculativeEngine(target, draft, target_num_blocks=16, draft_num_blocks=16, block_size=4)
+
+    gen_cpu = torch.Generator(device="cpu").manual_seed(123)
+    res = engine.generate(
+        torch.tensor([[1, 2, 3]], dtype=torch.int64),
+        max_new_tokens=12,
+        lookahead_k=3,
+        temperature=0.8,
+        generator=gen_cpu,
+    )
+    assert res.num_generated == 12
+    assert engine.target_kv_manager.num_free_blocks() == 16
+    assert engine.draft_kv_manager.num_free_blocks() == 16
+
+    if torch.cuda.is_available():
+        with pytest.raises(ValueError):
+            engine.generate(
+                torch.tensor([[1, 2, 3]], dtype=torch.int64),
+                max_new_tokens=4,
+                lookahead_k=2,
+                generator=torch.Generator(device="cuda"),
+            )

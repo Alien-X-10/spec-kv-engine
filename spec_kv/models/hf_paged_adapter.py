@@ -195,20 +195,30 @@ class HFPagedModelAdapter:
         model_name_or_path: str,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.float16,
+        load_in_4bit: bool = False,
         **hf_kwargs: Any,
     ) -> HFPagedModelAdapter:
-        """Load a HuggingFace causal LM in FP16 eager mode (no FlashAttention-2 or BF16) and wrap it."""
+        """Load a HuggingFace causal LM in FP16 eager mode (optionally BitsAndBytes 4-bit NF4) and wrap it."""
         from transformers import AutoModelForCausalLM
 
         if dtype == torch.bfloat16:
             raise ValueError("T4 (SM 7.5) does not natively support BF16; use torch.float16")
 
-        kwargs = {
+        kwargs: dict[str, Any] = {
             "torch_dtype": dtype,
             "attn_implementation": "eager",
             "low_cpu_mem_usage": True,
         }
         kwargs.update(hf_kwargs)
+
+        if load_in_4bit and "quantization_config" not in kwargs:
+            from transformers import BitsAndBytesConfig
+
+            kwargs["quantization_config"] = BitsAndBytesConfig(
+                load_in_4bit=True,
+                bnb_4bit_compute_dtype=torch.float16,
+                bnb_4bit_quant_type="nf4",
+            )
 
         if "device_map" not in kwargs:
             target_dev = torch.device(device)

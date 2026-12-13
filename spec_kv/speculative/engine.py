@@ -8,7 +8,7 @@ import torch
 
 from _spec_kv_cpp import PagedBlockManager
 from spec_kv.kv_cache import Int8KVCachePool
-from spec_kv.speculative.rejection_sampler import logits_to_probs, speculative_verify
+from spec_kv.speculative.rejection_sampler import _devices_equal, logits_to_probs, speculative_verify
 
 
 @runtime_checkable
@@ -93,17 +93,17 @@ class SpeculativeEngine:
         target_kv_cache: Int8KVCachePool | None = None,
         draft_kv_cache: Int8KVCachePool | None = None,
     ) -> None:
-        if target_model.device != draft_model.device:
+        if not _devices_equal(target_model.device, draft_model.device):
             raise ValueError(
                 f"Target device {target_model.device} != draft device {draft_model.device}"
             )
-        if target_model.vocab_size != draft_model.vocab_size:
-            raise ValueError(
-                f"Target vocab_size {target_model.vocab_size} != draft vocab_size {draft_model.vocab_size}"
-            )
+        vocab_size = min(int(target_model.vocab_size), int(draft_model.vocab_size))
+        if vocab_size <= 0:
+            raise ValueError(f"vocab_size must be positive, got {vocab_size}")
 
         self.target_model = target_model
         self.draft_model = draft_model
+        self.vocab_size = vocab_size
         self.device = target_model.device
         self.block_size = int(block_size)
 
@@ -193,7 +193,7 @@ class SpeculativeEngine:
         position_ids = torch.arange(
             start_pos, start_pos + step_len, dtype=torch.int64, device=self.device
         ).unsqueeze(0)
-        return model.forward_step(
+        logits = model.forward_step(
             input_ids=input_ids,
             position_ids=position_ids,
             kv_cache=kv_cache,
@@ -201,6 +201,7 @@ class SpeculativeEngine:
             block_tables=block_tables,
             context_lens=context_lens,
         )
+        return logits[..., : self.vocab_size]
 
     @torch.inference_mode()
     def generate(
@@ -230,6 +231,8 @@ class SpeculativeEngine:
         prompt_len = int(prompt_ids.shape[1])
         if prompt_len == 0:
             raise ValueError("prompt_ids must contain at least 1 token")
+        if generator is not None and not _devices_equal(generator.device, self.device):
+            raise ValueError(f"generator device {generator.device} != engine device {self.device}")
 
         if seq_id is None:
             seq_id = self.allocate_seq_id()

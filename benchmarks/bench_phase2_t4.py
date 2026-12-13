@@ -21,14 +21,20 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--target-model",
         type=str,
-        default="Qwen/Qwen2.5-7B-Instruct-GPTQ-Int4",
-        help="Target causal LM (GPTQ-Int4 or AWQ recommended for 16 GB T4)",
+        default="Qwen/Qwen2.5-7B-Instruct",
+        help="Target causal LM (default loaded in BitsAndBytes 4-bit NF4 for 16 GB T4)",
     )
     parser.add_argument(
         "--draft-model",
         type=str,
         default="Qwen/Qwen2.5-0.5B-Instruct",
         help="FP16 draft causal LM",
+    )
+    parser.add_argument(
+        "--load-in-4bit",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Load target model in 4-bit NF4 via BitsAndBytesConfig (default: True for non-GPTQ/AWQ models)",
     )
     parser.add_argument("--prompt", type=str, default=DEFAULT_PROMPT)
     parser.add_argument("--max-new-tokens", type=int, default=128)
@@ -38,6 +44,17 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-blocks", type=int, default=256)
     parser.add_argument("--repeats", type=int, default=3)
     return parser.parse_args()
+
+
+def _encode_prompt(tokenizer, prompt: str, device: torch.device) -> torch.Tensor:
+    if hasattr(tokenizer, "apply_chat_template") and getattr(tokenizer, "chat_template", None):
+        formatted = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            tokenize=False,
+            add_generation_prompt=True,
+        )
+        return tokenizer.encode(formatted, return_tensors="pt", add_special_tokens=False).to(device)
+    return tokenizer.encode(prompt, return_tensors="pt").to(device)
 
 
 def main() -> None:
@@ -51,19 +68,24 @@ def main() -> None:
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(device)
     cap = torch.cuda.get_device_capability(device)
+    use_4bit = (
+        args.load_in_4bit
+        if args.load_in_4bit is not None
+        else ("gptq" not in args.target_model.lower() and "awq" not in args.target_model.lower())
+    )
     print(f"GPU: {gpu_name} (SM {cap[0]}.{cap[1]})")
-    print(f"Target: {args.target_model}")
+    print(f"Target: {args.target_model} (4-bit NF4={use_4bit})")
     print(f"Draft : {args.draft_model}")
 
     tokenizer = AutoTokenizer.from_pretrained(args.target_model)
-    prompt_ids = tokenizer.encode(args.prompt, return_tensors="pt").to(device)
+    prompt_ids = _encode_prompt(tokenizer, args.prompt, device)
     eos_id = tokenizer.eos_token_id
 
     target_adapter = HFPagedModelAdapter.from_pretrained(
-        args.target_model, device=device, dtype=torch.float16
+        args.target_model, device=device, dtype=torch.float16, load_in_4bit=use_4bit
     )
     draft_adapter = HFPagedModelAdapter.from_pretrained(
-        args.draft_model, device=device, dtype=torch.float16
+        args.draft_model, device=device, dtype=torch.float16, load_in_4bit=False
     )
 
     engine = SpeculativeEngine(

@@ -47,6 +47,14 @@ def logits_to_probs(
     return torch.softmax(scaled, dim=-1)
 
 
+def _devices_equal(d1: torch.device, d2: torch.device) -> bool:
+    if d1.type != d2.type:
+        return False
+    if d1.type == "cuda":
+        return (d1.index or 0) == (d2.index or 0)
+    return (d1.index or 0) == (d2.index or 0)
+
+
 def _normalize_probs_safe(probs: torch.Tensor) -> torch.Tensor:
     clamped = torch.clamp(probs, min=0.0)
     sums = clamped.sum(dim=-1, keepdim=True)
@@ -94,9 +102,9 @@ def speculative_verify(
         )
 
     device = draft_token_ids.device
-    if draft_probs.device != device or target_probs.device != device:
+    if not _devices_equal(draft_probs.device, device) or not _devices_equal(target_probs.device, device):
         raise ValueError("All input tensors to speculative_verify must be on the same device")
-    if generator is not None and generator.device != device:
+    if generator is not None and not _devices_equal(generator.device, device):
         raise ValueError(f"generator device {generator.device} != tensor device {device}")
 
     draft_ids = draft_token_ids.to(torch.int64)

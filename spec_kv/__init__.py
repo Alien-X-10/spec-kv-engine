@@ -8,6 +8,10 @@ __all__ = [
     "PagedKVCache",
     "Int8KVCachePool",
     "pack_block_tables",
+    "ContinuousBatchScheduler",
+    "RequestState",
+    "RequestStatus",
+    "SchedulerMetrics",
 ]
 
 
@@ -16,4 +20,8 @@ def __getattr__(name: str):
         from . import kv_cache
 
         return getattr(kv_cache, name)
+    if name in ("ContinuousBatchScheduler", "RequestState", "RequestStatus", "SchedulerMetrics"):
+        from . import scheduler
+
+        return getattr(scheduler, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

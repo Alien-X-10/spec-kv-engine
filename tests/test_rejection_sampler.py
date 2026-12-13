@@ -251,3 +251,26 @@ def test_monte_carlo_joint_sequence_distribution_20k() -> None:
     chi2 = float((((obs_counts - exp_counts) ** 2) / exp_counts).sum().item())
     p_value = _chi2_survival(chi2, len(all_keys) - 1)
     assert p_value > 0.005, f"Joint chi-square failed: chi2={chi2:.2f}, df={len(all_keys)-1}, p={p_value:.5f}"
+
+
+def test_device_normalization_helper() -> None:
+    from spec_kv.speculative.rejection_sampler import _devices_equal
+
+    assert _devices_equal(torch.device("cuda"), torch.device("cuda:0"))
+    assert _devices_equal(torch.device("cuda:0"), torch.device("cuda"))
+    assert not _devices_equal(torch.device("cuda:0"), torch.device("cuda:1"))
+    assert _devices_equal(torch.device("cpu"), torch.device("cpu:0"))
+    assert not _devices_equal(torch.device("cpu"), torch.device("cuda"))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_cuda_generator_device_normalization() -> None:
+    device = torch.device("cuda:0")
+    draft_ids = torch.tensor([[1, 2]], dtype=torch.int64, device=device)
+    draft_probs = torch.full((1, 2, 8), 1.0 / 8.0, dtype=torch.float32, device=device)
+    target_probs = torch.full((1, 3, 8), 1.0 / 8.0, dtype=torch.float32, device=device)
+    gen = torch.Generator(device="cuda").manual_seed(42)
+
+    accepted, num_acc = speculative_verify(draft_ids, draft_probs, target_probs, generator=gen)
+    assert len(accepted) == 1
+    assert 0 <= int(num_acc[0].item()) <= 2
