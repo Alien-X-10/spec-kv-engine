@@ -231,7 +231,7 @@ def _time_forward_step(
     seq_ids = [1000 + b for b in range(batch_size)]
     for sid in seq_ids:
         assert bm.reserve_speculative(sid, ctx_len + q_len)
-        bm.commit_and_rollback(sid, ctx_len)
+        bm.commit_and_rollback(sid, ctx_len + q_len)
 
     in_ids = torch.randint(1, min(1000, adapter.vocab_size), (batch_size, q_len), dtype=torch.int64, device=device)
     pos_ids = torch.arange(ctx_len, ctx_len + q_len, dtype=torch.int64, device=device).unsqueeze(0).expand(batch_size, q_len)
@@ -354,11 +354,12 @@ def main() -> None:
     draft_adapter = HFPagedModelAdapter.from_pretrained(
         args.draft_model, device=device, dtype=torch.float16, load_in_4bit=False
     )
+    bench2_blocks = max(args.num_blocks, 384)
     spec_engine = SpeculativeEngine(
         target_model=target_adapter,
         draft_model=draft_adapter,
-        target_num_blocks=320,
-        draft_num_blocks=320,
+        target_num_blocks=bench2_blocks,
+        draft_num_blocks=bench2_blocks,
         block_size=args.block_size,
     )
 

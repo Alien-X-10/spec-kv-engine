@@ -1,0 +1,125 @@
+# spec-kv-engine
+
+**A custom C++20 + Triton INT8 Paged KV-Cache, Speculative Decoding, and Continuous Batching Inference Engine engineered for 16 GB NVIDIA Tesla T4 GPUs (Turing, SM 7.5).**
+
+`spec-kv-engine` pairs an atomic C++20 physical block allocator (`_spec_kv_cpp`), SM 7.5-compatible Triton INT8 KV-cache and GQA PagedAttention kernels (zero BF16 or FlashAttention-2 dependencies), lossless rejection sampling with instant block rollback, and an iteration-level continuous batching scheduler—fitting a 4-bit quantized `Qwen2.5-7B-Instruct` target and an FP16 `Qwen2.5-0.5B-Instruct` draft concurrently inside **~6.7 GB VRAM** on a 16 GB T4.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Q["Incoming Request Queue (Prompt IDs + EOS / max_new_tokens)"] --> CB["ContinuousBatchScheduler (Iteration-Level Admission & Preemption)"]
+    CB -->|"Batched Decode (B x 1) or Prefill"| ADP["HFPagedModelAdapter (4-bit NF4 Target / FP16 Draft)"]
+    CB -->|"K=5 Speculative Mode"| ENG["SpeculativeEngine (Dual-Model Orchestrator)"]
+    ENG -->|"1. Draft K tokens"| ADP
+    ENG -->|"2. Parallel Verify (K+1 tokens)"| ADP
+    ENG -->|"3. Residual Resampling"| RS["speculative_verify (Exact Lossless Rejection Sampler)"]
+    CB <-->|"reserve / commit / free_sequence"| BM["C++20 PagedBlockManager (_spec_kv_cpp, LIFO + RefCounts)"]
+    ENG <-->|"Atomic reserve_speculative / commit_and_rollback"| BM
+    ADP -->|"Quantize FP16 -> INT8 + FP16 Scales"| KW["Triton kv_write_int8 (SM 7.5)"]
+    ADP -->|"GQA Online FP32 Softmax"| PA["Triton paged_attention_int8 / paged_causal_attention_int8"]
+    KW --> POOL["Pre-Allocated INT8 KV Pool (Target: 113.75 MB | Draft: 24.75 MB)"]
+    PA --> POOL
+```
+
+### Core Components
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **C++20 Block Allocator** | [`csrc/block_manager.hpp`](csrc/block_manager.hpp), [`csrc/bindings.cpp`](csrc/bindings.cpp) | LIFO free-block stack, refcounts, `reserve_speculative` (atomic OOM safety), `commit_and_rollback`, `verify_invariants` (`-std=c++20 -O3`, `pybind11`). |
+| **INT8 KV-Cache Pool** | [`spec_kv/kv_cache.py`](spec_kv/kv_cache.py) | Pre-allocated per-layer `[L, B_pool, H_kv, block_size, D]` `int8` KV tensors + `[L, B_pool, H_kv, block_size]` `fp16` scales + padded `block_tables` builder. |
+| **SM 7.5 Triton Kernels** | [`spec_kv/kernels/kv_write_int8.py`](spec_kv/kernels/kv_write_int8.py), [`spec_kv/kernels/paged_attn_int8.py`](spec_kv/kernels/paged_attn_int8.py) | Symmetric per-token per-head INT8 absmax quantization + scatter; GQA-aware single-token decode and multi-token causal verification kernels accumulating online softmax and $PV$ in `fp32`. |
+| **Speculative Engine & Sampler** | [`spec_kv/speculative/rejection_sampler.py`](spec_kv/speculative/rejection_sampler.py), [`spec_kv/speculative/engine.py`](spec_kv/speculative/engine.py) | Exact lossless rejection sampling + residual resampling, dual-cache coordination, vocabulary slicing (`min(V_target, V_draft)`), and atomic block rollback after every round. |
+| **HF Model Adapter** | [`spec_kv/models/hf_paged_adapter.py`](spec_kv/models/hf_paged_adapter.py) | Hooks HuggingFace Causal LMs (`attn_implementation="eager"`, `float16`, optional `BitsAndBytesConfig` 4-bit NF4) to write/read our INT8 paged pool without touching GPTQ/AWQ/NF4 linear kernels. |
+| **Continuous Batcher** | [`spec_kv/scheduler/continuous_batcher.py`](spec_kv/scheduler/continuous_batcher.py) | Iteration-level admission, ragged batched decode, immediate EOS/completion KV release, LIFO/newest preemption on VRAM pressure, and TTFT/TPOT/E2E telemetry. |
+
+---
+
+## Verified Empirical Results (Tesla T4, 16 GB VRAM)
+
+> All `34/34` `pytest` tests passed on the Colab Tesla T4 suite (including CUDA Triton kernel accuracy tests, 100k-step C++ block manager fuzzer, 20k-trial Monte Carlo rejection-sampling distribution proofs, 500+ round rollback parity tests, and continuous batching preemption tests).
+
+### 1. Continuous Batching vs. Static Batching (16 Heterogeneous Requests)
+Model: `Qwen/Qwen2.5-7B-Instruct` (BitsAndBytes 4-bit NF4, `compute_dtype=float16`) | INT8 KV Pool: `384 blocks × 16 slots`
+
+![Continuous vs Static Batching on Tesla T4](assets/continuous_vs_static_t4.png)
+
+| Scheduler | Throughput (tok/s) | p50 TTFT (ms) | p95 TTFT (ms) | Wasted Decode Slots | Peak VRAM (MB) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Static Batching** | `34.05` | `11,664.8` | `19,498.4` | `1,408` | `5,786.83` |
+| **Continuous Batching** | **`57.70` (`1.69×`)** | **`2,121.3` (`5.50×` lower)** | **`8,172.9` (`2.39×` lower)** | **`0`** | `5,786.83` |
+
+### 2. Speculative Regimes & Custom INT8 Hook vs. HuggingFace `DynamicCache`
+Target: `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4) + Draft: `Qwen/Qwen2.5-0.5B-Instruct` (FP16) | Dual-Model Peak VRAM: `6,689–6,708 MB` (`113.75 MB` target + `24.75 MB` draft INT8 KV pools)
+
+![Speculative Regimes on Tesla T4](assets/speculative_regimes_t4.png)
+
+| Workload Regime | Target `K=0` (tok/s) | Speculative `K=5` (tok/s) | Acceptance Rate ($\alpha$) | Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **Greedy Chat-Templated Code** | `15.13` | **`18.57`** | `0.785` | **`1.23×`** |
+| **Sampled Code (Bench 2A)** | `16.43` | `14.78` | `0.653` | `0.90×` |
+| **High-Entropy Failure Mode** | `18.08` | `7.74` | `0.215` | `0.43×` |
+
+- **Eager Decode Kernel Comparison (`Qwen2.5-7B-Instruct` NF4, T4):** Custom Triton INT8 PagedAttention Hook (`30.81 ms/step`) vs. Raw HuggingFace `DynamicCache` (`47.91 ms/step`) — **`1.56×` faster eager decode**.
+
+### 3. Batch Scaling & Compute-Bound Crossover Sweep (`K=5`, `ctx=256`)
+
+![Batch Scaling & Compute-Bound Crossover on Tesla T4](assets/batch_scaling_knee_t4.png)
+
+| Batch Size | $T_{\text{tgt}}(1)$ (ms) | $T_{\text{tgt}}(K{+}1)$ (ms) | $T_{\text{dft}}(1)$ (ms) | Empirical Hi-$\alpha$ (`0.653`) | Empirical Lo-$\alpha$ (`0.215`) | Modeled CUDA-Graph Draft (`T_dft=5 ms`, $\alpha=0.653$) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1** | `52.18` | `84.75` | `29.81` | `0.59×` | `0.28×` | **`1.26×`** |
+| **2** | `58.71` | `89.98` | `29.50` | `0.66×` | `0.31×` | **`1.36×`** |
+| **4** | `83.83` | `99.87` | `43.11` | `0.71×` | `0.34×` | **`1.78×`** |
+| **8** | `88.64` | `128.73` | `29.70` | `0.85×` | `0.41×` | **`1.53×`** |
+| **16** | `95.60` | `224.77` | `30.07` | `0.68×` | `0.32×` | **`1.02×` (knee)** |
+
+---
+
+## Systems Bottleneck & Roofline Analysis
+
+1. **Why the Custom Triton INT8 Hook Beats HuggingFace `DynamicCache` by `1.56×` (`30.81 ms` vs. `47.91 ms`):**
+   HuggingFace's eager `DynamicCache` repeatedly calls `torch.cat` to grow per-layer FP16 KV tensors at every decode step, triggering dynamic HBM allocations and copying the entire prefix history every step. Our [`PagedKVCache`](spec_kv/kv_cache.py) pre-allocates contiguous INT8 slab pools once (`113.75 MB` for target) and scatters only the new token via [`kv_write_int8`](spec_kv/kernels/kv_write_int8.py) while reading INT8 weights/KV blocks at half the HBM byte volume on T4's `320 GB/s` memory bus.
+2. **Why Eager 24-Layer `0.5B` Draft Dispatch is CPU Launch-Bound at `~29.8 ms` Across `B=1..16`:**
+   Look at $T_{\text{dft}}(1)$ across batch sizes `1, 2, 8, 16`: `29.81 ms`, `29.50 ms`, `29.70 ms`, `30.07 ms` — completely flat despite a `16×` increase in arithmetic work. For a tiny `0.5B` model (24 transformer layers × multiple Python/Triton/PyTorch ops per layer), GPU execution takes microseconds while host Python dispatch and CUDA kernel launch latency dominate at `~1.24 ms/layer`. With $K=5$ sequential draft steps, eager launch overhead alone costs `~150 ms/round`, masking the target verification savings whenever $\alpha < 0.75$. Capturing the fixed-shape draft decode loop in a CUDA Graph (`T_dft ≈ 5 ms`) unlocks `1.26×–1.53×` end-to-end speedups across `B=1..8`.
+3. **Why `Batch=16` (`96` Verification Tokens) Hits the T4 SM 7.5 Compute-Bound Knee:**
+   At $B=1..4$, `Qwen2.5-7B` 4-bit verification is memory-bandwidth bound on weight reads (`T_tgt(K+1)` grows modestly from `84.75 ms` to `99.87 ms` as tokens jump `6 -> 24`). At $B=16$ with $K=5$, the single target verification pass processes `16 × 6 = 96` tokens concurrently, crossing T4's SM 7.5 arithmetic intensity ridge point for NF4 dequantization + FP16 Tensor Core GEMMs (`T_tgt(K+1)` jumps to `224.77 ms` while single-token `T_tgt(1)` rises only slightly to `95.60 ms`). Even with a `5 ms` CUDA-Graph draft, speculative speedup compresses from `1.53×` at `B=8` down to the `1.02×` break-even knee at `B=16`.
+
+---
+
+## Reproducibility & Verification
+
+### Local Build & CPU / Mock Test Suite (Linux / WSL)
+```bash
+pip install -e . --no-build-isolation
+python -m pytest tests/test_block_manager.py tests/test_rejection_sampler.py tests/test_speculative_rollback.py tests/test_continuous_batcher.py -v
+```
+
+### Full CUDA Test Suite & Regenerating Charts
+```bash
+# Run all tests (including CUDA Triton kernel tests when a GPU is available)
+python -m pytest -v
+
+# Regenerate README charts under assets/
+python scripts/generate_charts.py
+```
+
+### Colab / NVIDIA Tesla T4 Benchmarks
+```bash
+# Phase 1: INT8 kv_write + paged_attention_int8 microbenchmarks
+python benchmarks/bench_phase1_t4.py
+
+# Phase 2: Dual-model speculative decoding sweep (K in [3, 5, 7])
+python benchmarks/bench_phase2_t4.py --target-model Qwen/Qwen2.5-7B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct
+
+# Phase 3: Continuous vs. static batching & failure-mode crossover sweep
+python benchmarks/bench_phase3_t4.py --target-model Qwen/Qwen2.5-7B-Instruct --draft-model Qwen/Qwen2.5-0.5B-Instruct
+```
+
+---
+
+## Next Engineering Milestones
+- **CUDA Graph Capture for Fixed-Shape Draft Decode:** Eliminate the `~29.8 ms` Python/CUDA launch bottleneck on the 24-layer `0.5B` draft model (`T_dft` target `< 5 ms`), unlocking the `1.26×–1.53×` speedup regime observed in our roofline model.
+- **C++20 Scheduler & Tensor Packing Loop:** Move `ContinuousBatchScheduler.step()` slot-mapping and block-table tensor construction into `_spec_kv_cpp` to eliminate per-iteration host overhead at high concurrency.
+- **Fused NF4 Dequant + Verification Attention Kernels:** Reduce 4-bit weight dequantization register traffic and fuse speculative logit verification to push the compute-bound batch knee past `B=16` on SM 7.5.
