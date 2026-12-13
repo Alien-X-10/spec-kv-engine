@@ -155,6 +155,27 @@ def _detect_attn_return_arity(decoder_layer: nn.Module) -> int:
     return 2
 
 
+def _detect_layer_forward_kwargs(decoder_layer: nn.Module) -> dict[str, bool]:
+    """Inspect decoder_layer.forward signature once so graph decode skips unsupported kwargs."""
+    try:
+        sig = inspect.signature(type(decoder_layer).forward)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        return {
+            "attention_mask": has_var_kw or "attention_mask" in params,
+            "use_cache": has_var_kw or "use_cache" in params,
+            "position_ids": has_var_kw or "position_ids" in params,
+            "position_embeddings": has_var_kw or "position_embeddings" in params,
+        }
+    except (OSError, TypeError, ValueError):
+        return {
+            "attention_mask": True,
+            "use_cache": True,
+            "position_ids": True,
+            "position_embeddings": True,
+        }
+
+
 class HFPagedModelAdapter:
     """Hooks HuggingFace causal LMs (Qwen2/Llama/Mistral) to use our INT8 paged KV-cache kernels.
 
@@ -187,6 +208,22 @@ class HFPagedModelAdapter:
         self._active_ctx: PagedAttentionContext | None = None
         self._orig_forwards: list[Any] = []
         self._attn_return_arity = _detect_attn_return_arity(self._layers[0])
+        self._layer_kw_flags = _detect_layer_forward_kwargs(self._layers[0])
+        self._supports_graph_decode_body = all(
+            hasattr(self._core, attr) for attr in ("embed_tokens", "rotary_emb", "layers", "norm")
+        ) and hasattr(self.model, "lm_head")
+
+        self._cuda_kv_write = None
+        self._cuda_paged_attn = None
+        self._cuda_paged_causal_attn = None
+        if self.device.type == "cuda":
+            from spec_kv.kernels.kv_write_int8 import kv_write_int8
+            from spec_kv.kernels.paged_attn_int8 import paged_attention_int8, paged_causal_attention_int8
+
+            self._cuda_kv_write = kv_write_int8
+            self._cuda_paged_attn = paged_attention_int8
+            self._cuda_paged_causal_attn = paged_causal_attention_int8
+
         self._install_hooks()
 
     @classmethod
@@ -311,13 +348,21 @@ class HFPagedModelAdapter:
             k_cache_l, v_cache_l, k_scales_l, v_scales_l = ctx.kv_cache.layer_tensors(layer_idx)
 
             if k_flat.device.type == "cuda":
-                from spec_kv.kernels.kv_write_int8 import kv_write_int8
-                from spec_kv.kernels.paged_attn_int8 import paged_attention_int8, paged_causal_attention_int8
+                kv_write_fn = self._cuda_kv_write
+                paged_attn_fn = self._cuda_paged_attn
+                paged_causal_fn = self._cuda_paged_causal_attn
+                if kv_write_fn is None or paged_attn_fn is None or paged_causal_fn is None:
+                    from spec_kv.kernels.kv_write_int8 import kv_write_int8
+                    from spec_kv.kernels.paged_attn_int8 import paged_attention_int8, paged_causal_attention_int8
 
-                kv_write_int8(k_flat, v_flat, k_cache_l, v_cache_l, k_scales_l, v_scales_l, ctx.slot_mapping)
+                    kv_write_fn = kv_write_int8
+                    paged_attn_fn = paged_attention_int8
+                    paged_causal_fn = paged_causal_attention_int8
+
+                kv_write_fn(k_flat, v_flat, k_cache_l, v_cache_l, k_scales_l, v_scales_l, ctx.slot_mapping)
                 q_in = query_states.transpose(1, 2).to(torch.float16).contiguous()
                 if q_len == 1:
-                    attn_out = paged_attention_int8(
+                    attn_out = paged_attn_fn(
                         q_in.squeeze(1),
                         k_cache_l,
                         v_cache_l,
@@ -328,7 +373,7 @@ class HFPagedModelAdapter:
                         sm_scale=scaling,
                     ).unsqueeze(1)
                 else:
-                    attn_out = paged_causal_attention_int8(
+                    attn_out = paged_causal_fn(
                         q_in,
                         k_cache_l,
                         v_cache_l,
@@ -390,5 +435,56 @@ class HFPagedModelAdapter:
                 output_hidden_states=False,
             )
             return outputs.logits
+        finally:
+            self._active_ctx = prev_ctx
+
+    @torch.inference_mode()
+    def forward_decode_graph_body(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        kv_cache: Int8KVCachePool,
+        slot_mapping: torch.Tensor,
+        block_tables: torch.Tensor,
+        context_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """CUDA-Graph-safe single-token decode path bypassing HF dynamic causal mask ops."""
+        if input_ids.shape[1] != 1 or not self._supports_graph_decode_body:
+            return self.forward_step(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                kv_cache=kv_cache,
+                slot_mapping=slot_mapping,
+                block_tables=block_tables,
+                context_lens=context_lens,
+            )
+
+        prev_ctx = self._active_ctx
+        self._active_ctx = PagedAttentionContext(
+            kv_cache=kv_cache,
+            slot_mapping=slot_mapping,
+            block_tables=block_tables,
+            context_lens=context_lens,
+        )
+        try:
+            hidden_states = self._core.embed_tokens(input_ids)
+            position_embeddings = self._core.rotary_emb(hidden_states, position_ids)
+
+            layer_kwargs: dict[str, Any] = {}
+            if self._layer_kw_flags["attention_mask"]:
+                layer_kwargs["attention_mask"] = None
+            if self._layer_kw_flags["position_ids"]:
+                layer_kwargs["position_ids"] = position_ids
+            if self._layer_kw_flags["use_cache"]:
+                layer_kwargs["use_cache"] = False
+            if self._layer_kw_flags["position_embeddings"]:
+                layer_kwargs["position_embeddings"] = position_embeddings
+
+            for layer in self._layers:
+                layer_out = layer(hidden_states, **layer_kwargs)
+                hidden_states = layer_out[0] if isinstance(layer_out, tuple) else layer_out
+
+            hidden_states = self._core.norm(hidden_states)
+            return self.model.lm_head(hidden_states)
         finally:
             self._active_ctx = prev_ctx

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import Protocol, runtime_checkable
+from typing import Protocol, Sequence, runtime_checkable
 
 import torch
 
@@ -56,6 +56,8 @@ class SpeculativeGenerationResult:
     total_draft_proposed: int
     total_draft_accepted: int
     elapsed_s: float
+    draft_elapsed_s: float = 0.0
+    draft_forward_calls: int = 0
 
     @property
     def num_generated(self) -> int:
@@ -79,6 +81,12 @@ class SpeculativeGenerationResult:
             return 0.0
         return (self.elapsed_s * 1000.0) / float(self.num_generated)
 
+    @property
+    def avg_draft_step_ms(self) -> float:
+        if self.draft_forward_calls == 0:
+            return 0.0
+        return (self.draft_elapsed_s * 1000.0) / float(self.draft_forward_calls)
+
 
 class SpeculativeEngine:
     """Dual-model speculative decoding engine with atomic C++20 KV-cache rollback."""
@@ -92,6 +100,8 @@ class SpeculativeEngine:
         block_size: int = 16,
         target_kv_cache: Int8KVCachePool | None = None,
         draft_kv_cache: Int8KVCachePool | None = None,
+        use_cuda_graph_draft: bool = False,
+        cuda_graph_batch_sizes: Sequence[int] = (1,),
     ) -> None:
         if not _devices_equal(target_model.device, draft_model.device):
             raise ValueError(
@@ -137,6 +147,16 @@ class SpeculativeEngine:
         if self.target_kv_manager.block_size() != self.draft_kv_manager.block_size():
             raise ValueError("target_kv_cache and draft_kv_cache must share the same block_size")
         self.block_size = self.target_kv_manager.block_size()
+        self.use_cuda_graph_draft = bool(use_cuda_graph_draft)
+        if self.use_cuda_graph_draft:
+            from spec_kv.models.cuda_graph_runner import CUDAGraphDraftRunner
+
+            self.draft_model = CUDAGraphDraftRunner(
+                self.draft_model,
+                self.draft_kv_cache,
+                batch_sizes=cuda_graph_batch_sizes,
+            )
+            self.draft_model.capture()
         self._next_seq_id = 1
 
     def allocate_seq_id(self) -> int:
@@ -255,6 +275,9 @@ class SpeculativeEngine:
         num_rounds = 0
         total_draft_proposed = 0
         total_draft_accepted = 0
+        draft_forward_calls = 0
+        draft_cpu_elapsed_s = 0.0
+        draft_cuda_events: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
 
         try:
             # --- Prefill ---
@@ -352,13 +375,30 @@ class SpeculativeEngine:
                 draft_probs_list: list[torch.Tensor] = []
                 cur_tok = next_token
                 for step_idx in range(k_round):
-                    d_logits = self._run_model_step(
-                        self.draft_model,
-                        self.draft_kv_cache,
-                        seq_id,
-                        cur_tok,
-                        start_pos=start_pos + step_idx,
-                    )
+                    if self.device.type == "cuda":
+                        ev_start = torch.cuda.Event(enable_timing=True)
+                        ev_end = torch.cuda.Event(enable_timing=True)
+                        ev_start.record()
+                        d_logits = self._run_model_step(
+                            self.draft_model,
+                            self.draft_kv_cache,
+                            seq_id,
+                            cur_tok,
+                            start_pos=start_pos + step_idx,
+                        )
+                        ev_end.record()
+                        draft_cuda_events.append((ev_start, ev_end))
+                    else:
+                        t_d0 = time.perf_counter()
+                        d_logits = self._run_model_step(
+                            self.draft_model,
+                            self.draft_kv_cache,
+                            seq_id,
+                            cur_tok,
+                            start_pos=start_pos + step_idx,
+                        )
+                        draft_cpu_elapsed_s += time.perf_counter() - t_d0
+                    draft_forward_calls += 1
                     d_tok, d_prob = self._sample_from_logits(
                         d_logits[:, -1, :], temperature, top_k, top_p, generator
                     )
@@ -446,6 +486,9 @@ class SpeculativeEngine:
 
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
+                draft_elapsed_s = sum(e0.elapsed_time(e1) for e0, e1 in draft_cuda_events) / 1000.0
+            else:
+                draft_elapsed_s = draft_cpu_elapsed_s
             elapsed = time.perf_counter() - t_start
             gen_t = torch.tensor([generated_list], dtype=torch.int64, device=self.device)
             return SpeculativeGenerationResult(
@@ -455,6 +498,8 @@ class SpeculativeEngine:
                 total_draft_proposed=total_draft_proposed,
                 total_draft_accepted=total_draft_accepted,
                 elapsed_s=elapsed,
+                draft_elapsed_s=draft_elapsed_s,
+                draft_forward_calls=draft_forward_calls,
             )
         finally:
             if free_on_finish:
