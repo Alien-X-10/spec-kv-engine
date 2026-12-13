@@ -151,3 +151,7 @@ class PagedKVCache:
 
     def memory_footprint_mb(self) -> float:
         return self.memory_footprint_bytes() / (1024.0 * 1024.0)
+
+
+Int8KVCachePool = PagedKVCache
+

@@ -3,6 +3,7 @@ from __future__ import annotations
 __all__ = [
     "kv_write_int8",
     "paged_attention_int8",
+    "paged_causal_attention_int8",
 ]
 
 
@@ -11,8 +12,8 @@ def __getattr__(name: str):
         from .kv_write_int8 import kv_write_int8
 
         return kv_write_int8
-    if name == "paged_attention_int8":
-        from .paged_attn_int8 import paged_attention_int8
+    if name in ("paged_attention_int8", "paged_causal_attention_int8"):
+        from . import paged_attn_int8
 
-        return paged_attention_int8
+        return getattr(paged_attn_int8, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
